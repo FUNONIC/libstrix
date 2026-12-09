@@ -495,6 +495,48 @@ KERNELS: list[Kernel] = [
         },
         {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
     ),
+    # moe_w4a16_decode at the Qwen4-35B-A3B W4A16 shapes: group 32 (one scale
+    # per 32-k slice), w13 K = 2048 with SiLU, w2 K = 512.
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode-sized expert w13 GEMM over int4 experts, group 32 (bf16 / fp16 "
+        "scales [E, N, K/32]): the streaming kernel with one scale per lane "
+        "slice. K = 2048 with SiLU (Qwen4-35B-A3B). n % 128 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (2048,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode-sized expert w2 GEMM over the same group-32 int4 layout, the "
+        "topk weights applied on the output; K = 512 (Qwen4-35B-A3B). "
+        "n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (512,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
     Kernel(
         "moe_gemm_w4a16",
         "moe_gemm_w4a16",

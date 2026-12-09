@@ -43,6 +43,10 @@ from test_moe_wna16 import align, pack
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
+# Qwen4-35B-A3B W4A16 (compressed-tensors, group 32): top-8, w13 N=1024
+# K=2048, w2 N=2048 K=512.
+Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 32, "act": "silu"}
+MODELS = pytest.mark.parametrize("m", [QFN, Q4], ids=["flash-next-g128", "qwen4-g32"])
 TOKENS = [1, 2, 3, 4, 5, 8, 11, 16]
 
 
@@ -78,8 +82,8 @@ def run_w4(act, x, w, s, ids, tw, a_top_k):
 
 
 @pytest.mark.parametrize("tokens", TOKENS)
-def test_w13_matches_reference(tokens):
-    m = QFN
+@MODELS
+def test_w13_matches_reference(m, tokens):
     w, s, deq = w4_experts(m["e"], 2 * m["i"], m["h"], m["group"], seed=tokens)
     ids = routes(tokens, m["e"], m["top_k"], seed=tokens)
     x = randn((tokens, m["h"]), seed=100 + tokens)
@@ -92,8 +96,8 @@ def test_w13_matches_reference(tokens):
 @pytest.mark.parametrize("tokens", TOKENS)
 @pytest.mark.parametrize("weighted", [True, False])
 @pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float16])
-def test_w2_matches_reference(tokens, weighted, scale_dtype):
-    m = QFN
+@MODELS
+def test_w2_matches_reference(m, tokens, weighted, scale_dtype):
     w, s, deq = w4_experts(m["e"], m["h"], m["i"], m["group"], seed=200 + tokens,
                            scale_dtype=scale_dtype)
     ids = routes(tokens, m["e"], m["top_k"], seed=200 + tokens)
@@ -106,12 +110,12 @@ def test_w2_matches_reference(tokens, weighted, scale_dtype):
 
 
 @pytest.mark.parametrize("tokens", [1, 3, 4, 8, 16])
-def test_block_close_to_moe_gemm_w4a16(tokens):
+@MODELS
+def test_block_close_to_moe_gemm_w4a16(m, tokens):
     """The whole expert pass (w13 + silu-and-mul, w2 with routing weights, the
     per-slot outputs) against moe_gemm_w4a16 on its 16x64 decode tile: the
     two agree to a bf16 ulp or two, and the decode kernel is no further from
     the exact reference than moe_gemm_w4a16."""
-    m = QFN
     e, top_k, h, i, group = m["e"], m["top_k"], m["h"], m["i"], m["group"]
     w1, s1, d1 = w4_experts(e, 2 * i, h, group, seed=51)
     w2, s2, d2 = w4_experts(e, h, i, group, seed=52)
@@ -149,12 +153,12 @@ def test_block_close_to_moe_gemm_w4a16(tokens):
 
 
 @pytest.mark.parametrize("gemm", ["w13", "w2"])
-def test_batch_invariant(gemm, monkeypatch):
+@MODELS
+def test_batch_invariant(m, gemm, monkeypatch):
     """A token's rows are the same bits alone, in a batch of 8 or 16, and at
     every token width the kernel may run (the speculative verify step and the
     plain decode step must agree; the streaming kernel runs 1, 2 or 4, a cap
     of 8 runs 4)."""
-    m = QFN
     e, top_k, h, i, group = m["e"], m["top_k"], m["h"], m["i"], m["group"]
     n, k = (2 * i, h) if gemm == "w13" else (h, i)
     w, s, _ = w4_experts(e, n, k, group, seed=61)
@@ -182,8 +186,8 @@ def test_batch_invariant(gemm, monkeypatch):
 
 
 @pytest.mark.parametrize("case", DEGENERATE)
-def test_degenerate_routing(case):
-    m = QFN
+@MODELS
+def test_degenerate_routing(m, case):
     tokens = 8
     w, s, deq = w4_experts(m["e"], 2 * m["i"], m["h"], m["group"], seed=71)
     ids = degenerate_routes(case, tokens, m["e"], m["top_k"], seed=72)
@@ -196,28 +200,26 @@ def test_degenerate_routing(case):
 
 
 def test_rejects_other_shapes():
-    """The streaming kernel is the only w4 kernel: other K, group 32 or fp32
-    scales are refused (the plugin's gate never sends them)."""
+    """The streaming kernel is the only w4 kernel: a K / group pair it is not
+    built for (Flash-Next K with group 32, Qwen4 K with group 128, group 64)
+    or fp32 scales are refused (the plugin's gate never sends them)."""
     m = QFN
     ids = routes(1, 4, m["top_k"], seed=94)
-    x = randn((1, m["h"]), seed=95)
-    for group, sdt in ((32, torch.bfloat16), (128, torch.float32)):
-        w, s, _ = w4_experts(4, 2 * m["i"], m["h"], group, seed=96, scale_dtype=sdt)
-        with pytest.raises(RuntimeError, match="w4: w13 K = 2560"):
-            run_w4("silu", x, w, s, ids, None, m["top_k"])
-    w, s, _ = w4_experts(4, 2 * m["i"], 2048, 128, seed=97)
-    with pytest.raises(RuntimeError, match="w4: w13 K = 2560"):
-        run_w4("silu", randn((1, 2048), seed=98), w, s, ids, None, m["top_k"])
+    for k, group, sdt in ((2560, 32, torch.bfloat16), (2560, 128, torch.float32),
+                          (2048, 128, torch.bfloat16), (2048, 64, torch.bfloat16)):
+        w, s, _ = w4_experts(4, 2 * m["i"], k, group, seed=96, scale_dtype=sdt)
+        with pytest.raises(RuntimeError, match="w4: group 128 with w13 K = 2560"):
+            run_w4("silu", randn((1, k), seed=95), w, s, ids, None, m["top_k"])
 
 
-def test_plugin_gate_takes_flash_next(monkeypatch):
+@MODELS
+def test_plugin_gate_takes_flash_next(m, monkeypatch):
     """strix_vllm.moe._w4_decode_ok: the Flash-Next layout up to the cap
     (16 by default), nothing past it or with STRIX_DISABLE=moe_w4a16_decode."""
     import os
 
     from strix_vllm import moe as pm
 
-    m = QFN
     w1, s1, _ = w4_experts(4, 2 * m["i"], m["h"], m["group"], seed=81)
     w2, s2, _ = w4_experts(4, m["h"], m["i"], m["group"], seed=82)
     x = randn((1, m["h"]), seed=83)
@@ -227,8 +229,8 @@ def test_plugin_gate_takes_flash_next(monkeypatch):
     monkeypatch.setattr(pm, "_W4_DECODE_MAX_TOKENS", 16)
     cap = pm._W4_DECODE_MAX_TOKENS
     for t in (1, cap):
-        assert pm._w4_decode_ok(t, 128, "silu", x, w1, w2, s1, s2)
-    assert not pm._w4_decode_ok(cap + 1, 128, "silu", x, w1, w2, s1, s2)
-    assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1.float(), s2.float())
+        assert pm._w4_decode_ok(t, m["group"], "silu", x, w1, w2, s1, s2)
+    assert not pm._w4_decode_ok(cap + 1, m["group"], "silu", x, w1, w2, s1, s2)
+    assert not pm._w4_decode_ok(1, m["group"], "silu", x, w1, w2, s1.float(), s2.float())
     monkeypatch.setenv("STRIX_DISABLE", "moe_w4a16_decode")
-    assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1, s2)
+    assert not pm._w4_decode_ok(1, m["group"], "silu", x, w1, w2, s1, s2)

@@ -69,7 +69,12 @@ ARCH_GATED = {
     # int4 experts at <= STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens on
     # moe_decode (exact (q - 8) weights, fp32 dot2 sums): another summation
     # order than moe_gemm_w4a16's, so measured models only (strix_vllm/moe.py).
-    "moe_w4a16_decode": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
+    "moe_w4a16_decode": (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        # Qwen4-35B-A3B W4A16 (compressed-tensors int4 experts, group 32).
+        "Qwen4MoeForConditionalGeneration",
+    ),
 }
 
 
