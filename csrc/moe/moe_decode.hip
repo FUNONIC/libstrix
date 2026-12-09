@@ -66,6 +66,10 @@ namespace strix {
 namespace {
 
 constexpr int kDecMaxTokens = 16;
+// The w4 streaming kernel at group 32 stages at most 4 tokens per block (TB)
+// and routes per slot, so it takes speculative-verify batches past 16
+// (Qwen4-35B-A3B W4A16: 8 sequences x (1 + 2 MTP) = 24 tokens).
+constexpr int kDecW4G32MaxTokens = 64;
 constexpr int kChunkU4 = 32;     // uint4 per wave load (512 B)
 constexpr int kScaleBlock = 128;
 constexpr int kMaxKBlocks = 64;  // block scales: K <= 8192
@@ -1177,10 +1181,13 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                   topk_ids.is_contiguous(),
               "topk_ids: contiguous int32 [T, top_k]");
   const int64_t tokens = topk_ids.size(0), slots = tokens * topk_ids.size(1);
-  TORCH_CHECK(tokens <= kDecMaxTokens, "moe_decode takes at most 16 tokens");
-  if (slots == 0) return;
   TORCH_CHECK(mode == "fp8_raw" || mode == "w4", "mode must be fp8_raw or w4, got ", mode);
   const bool w4 = mode == "w4";
+  const bool w4_g32 = w4 && w_scale.has_value() && w_scale->dim() == 3 &&
+                      w_scale->size(2) > 0 && 2 * w.size(2) / w_scale->size(2) == 32;
+  TORCH_CHECK(tokens <= (w4_g32 ? kDecW4G32MaxTokens : kDecMaxTokens),
+              "moe_decode takes at most 16 tokens (64 for group-32 w4)");
+  if (slots == 0) return;
   const int ac = activation == "none"        ? kActNone
                  : activation == "silu"      ? kActSilu
                  : activation == "gelu_tanh" ? kActGeluTanh

@@ -48,6 +48,7 @@ QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
 Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 32, "act": "silu"}
 MODELS = pytest.mark.parametrize("m", [QFN, Q4], ids=["flash-next-g128", "qwen4-g32"])
 TOKENS = [1, 2, 3, 4, 5, 8, 11, 16]
+Q4_TOKENS = [24, 32, 48, 64]  # group 32 only: the verify-sized batches
 
 
 @pytest.fixture(autouse=True)
@@ -234,3 +235,37 @@ def test_plugin_gate_takes_flash_next(m, monkeypatch):
     assert not pm._w4_decode_ok(1, m["group"], "silu", x, w1, w2, s1.float(), s2.float())
     monkeypatch.setenv("STRIX_DISABLE", "moe_w4a16_decode")
     assert not pm._w4_decode_ok(1, m["group"], "silu", x, w1, w2, s1, s2)
+
+
+@pytest.mark.parametrize("tokens", Q4_TOKENS)
+def test_qwen4_g32_large_batches(tokens):
+    """Group 32 takes verify-sized batches past 16 tokens: both GEMMs against
+    the exact reference, and the plugin gate admits them up to its cap."""
+    from strix_vllm import moe as pm
+
+    m = Q4
+    w1, s1, d1 = w4_experts(m["e"], 2 * m["i"], m["h"], m["group"], seed=400 + tokens)
+    w2, s2, d2 = w4_experts(m["e"], m["h"], m["i"], m["group"], seed=500 + tokens)
+    ids = routes(tokens, m["e"], m["top_k"], seed=600 + tokens)
+    x = randn((tokens, m["h"]), seed=700 + tokens)
+    tw = torch.rand(tokens * m["top_k"], device="cuda", generator=gen(tokens))
+    c2 = run_w4("silu", x, w1, s1, ids, None, m["top_k"])
+    assert not c2.isnan().any()
+    ref2 = act_mul_strix(gemm_ref(x, d1, m["e"], ids, m["top_k"]), "silu", torch.bfloat16)
+    assert_matches(c2, ref2, same_min=0.95)
+    c3 = run_w4("none", c2, w2, s2, ids, tw, 1)
+    assert not c3.isnan().any()
+    assert_matches(c3, gemm_ref(c2, d2, m["e"], ids, 1, tw).to(torch.bfloat16), same_min=0.95)
+    assert pm._w4_decode_ok(tokens, 32, "silu", x, w1, w2, s1, s2)
+
+
+def test_g128_keeps_16_token_cap():
+    """Flash-Next (group 128) stays at 16 tokens in the op and the gate."""
+    from strix_vllm import moe as pm
+
+    m = QFN
+    w, s, _ = w4_experts(8, 2 * m["i"], m["h"], m["group"], seed=801)
+    ids = routes(17, 8, m["top_k"], seed=802)
+    with pytest.raises(RuntimeError, match="at most 16 tokens"):
+        run_w4("silu", randn((17, m["h"]), seed=803), w, s, ids, None, m["top_k"])
+    assert not pm._w4_decode_ok(17, 128, "silu", None, w, w, s, s)

@@ -496,7 +496,7 @@ KERNELS: list[Kernel] = [
         {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
     ),
     # moe_w4a16_decode at the Qwen4-35B-A3B W4A16 shapes: group 32 (one scale
-    # per 32-k slice), w13 K = 2048 with SiLU, w2 K = 512.
+    # per 32-k slice), w13 K = 2048 with SiLU, w2 K = 512, up to 64 tokens.
     Kernel(
         "moe_decode",
         "moe_w4a16_decode",
@@ -511,7 +511,7 @@ KERNELS: list[Kernel] = [
             "quant": "wna16",
             "group_size": (32,),
             "activation": ("silu",),
-            "tokens": Range(lo=1, hi=16),
+            "tokens": Range(lo=1, hi=64),
             "k": (2048,),
             "n": Range(lo=128, multiple=128),
         },
@@ -531,7 +531,7 @@ KERNELS: list[Kernel] = [
             "quant": "wna16",
             "group_size": (32,),
             "activation": ("silu",),
-            "tokens": Range(lo=1, hi=16),
+            "tokens": Range(lo=1, hi=64),
             "k": (512,),
             "n": Range(lo=128, multiple=128),
         },
