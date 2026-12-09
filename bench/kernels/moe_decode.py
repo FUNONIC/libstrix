@@ -65,6 +65,17 @@ MODELS = {
         "fmt": "w4",
         "group": 128,
     },
+    # Qwen4-35B-A3B W4A16 (compressed-tensors int4 experts, group 32); the
+    # same expert shapes as qwen3.6-fp8 (Qwen4-35B-A3B FP8).
+    "qwen4-w4": {
+        "e": 256,
+        "top_k": 8,
+        "h": 2048,
+        "i": 512,
+        "act": "silu",
+        "fmt": "w4",
+        "group": 32,
+    },
 }
 
 
