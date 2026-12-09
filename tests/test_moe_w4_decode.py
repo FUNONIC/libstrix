@@ -264,8 +264,8 @@ def test_g128_keeps_16_token_cap():
     from strix_vllm import moe as pm
 
     m = QFN
-    w, s, _ = w4_experts(8, 2 * m["i"], m["h"], m["group"], seed=801)
-    ids = routes(17, 8, m["top_k"], seed=802)
+    w, s, _ = w4_experts(16, 2 * m["i"], m["h"], m["group"], seed=801)
+    ids = routes(17, 16, m["top_k"], seed=802)
     with pytest.raises(RuntimeError, match="at most 16 tokens"):
         run_w4("silu", randn((17, m["h"]), seed=803), w, s, ids, None, m["top_k"])
     assert not pm._w4_decode_ok(17, 128, "silu", None, w, w, s, s)
