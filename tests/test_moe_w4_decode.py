@@ -228,7 +228,8 @@ def test_plugin_gate_takes_flash_next(m, monkeypatch):
     if not os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS"):
         assert pm._W4_DECODE_MAX_TOKENS == 16
     monkeypatch.setattr(pm, "_W4_DECODE_MAX_TOKENS", 16)
-    cap = pm._W4_DECODE_MAX_TOKENS
+    monkeypatch.setattr(pm, "_W4_G32_DECODE_MAX_TOKENS", 64)
+    cap = 64 if m["group"] == 32 else 16
     for t in (1, cap):
         assert pm._w4_decode_ok(t, m["group"], "silu", x, w1, w2, s1, s2)
     assert not pm._w4_decode_ok(cap + 1, m["group"], "silu", x, w1, w2, s1, s2)
