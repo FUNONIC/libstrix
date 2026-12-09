@@ -549,12 +549,17 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   constexpr int kPeriodBytes = RPP * KU * 16;
   constexpr int kActU4 = TB * 4 * KU;                     // 16-byte activation pieces
   constexpr int kAL = (kActU4 + kThreads - 1) / kThreads;  // per thread
-  constexpr int kScDw = kHalves * kBlkRows * G / 2;       // scale dwords (two 16-bit)
+  // Group 128 stages the block's scales in LDS as fp32; group 32 (one scale
+  // per lane slice) loads each lane's scale from global next to its weight
+  // slice (32 lanes: 64 contiguous bytes), double-buffered the same way, so
+  // the prologue does not wait on scales and LDS holds activations only.
+  constexpr bool kLdsScales = GPS != 1;
+  constexpr int kScDw = kLdsScales ? kHalves * kBlkRows * G / 2 : 1;  // scale dwords
   constexpr int kSL = (kScDw + kThreads - 1) / kThreads;
   static_assert((kBlkRows * G) % 2 == 0);
 
   __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
-  __shared__ float s_sc[kHalves * kBlkRows * G];                // [half][row][group]
+  __shared__ float s_sc[kLdsScales ? kHalves * kBlkRows * G : 1];  // [half][row][group]
 
   const int tid = threadIdx.x, lane = tid % kWave;
   const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -617,12 +622,14 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   const uint16_t* se = w_scale + (int64_t)e * s_es;
   typedef uint32_t sstage_t __attribute__((ext_vector_type(kSL)));
   sstage_t sv;
+  if constexpr (kLdsScales) {
 #pragma unroll
-  for (int u = 0; u < kSL; ++u) {
-    const int d = min(tid + u * kThreads, kScDw - 1);
-    const int h = d / (kBlkRows * G / 2), r = d - h * (kBlkRows * G / 2);
-    const int row0 = (h ? half_n : 0) + c0;
-    sv[u] = reinterpret_cast<const uint32_t*>(se + (int64_t)row0 * G)[r];
+    for (int u = 0; u < kSL; ++u) {
+      const int d = min(tid + u * kThreads, kScDw - 1);
+      const int h = d / (kBlkRows * G / 2), r = d - h * (kBlkRows * G / 2);
+      const int row0 = (h ? half_n : 0) + c0;
+      sv[u] = reinterpret_cast<const uint32_t*>(se + (int64_t)row0 * G)[r];
+    }
   }
   const uint8_t* we = w + (int64_t)e * w_es;
   auto wptr = [&](int p) {  // the wave's period p, as uint4 (uniform)
@@ -631,18 +638,31 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     const int row0 = (h ? half_n : 0) + c0 + wave * HR;
     return reinterpret_cast<const uint4*>(we + (int64_t)row0 * (KU * 16) + pp * kPeriodBytes);
   };
-  auto issue = [&](uint4 (&buf)[PJ], int p) {
+  // Group 32: the wave's period p of scales, [rows][G] = PJ * 32 slices.
+  auto sptr = [&](int p) {
+    const int h = SILU && p >= NPH;
+    const int pp = h ? p - NPH : p;
+    const int row0 = (h ? half_n : 0) + c0 + wave * HR;
+    return se + (int64_t)row0 * G + pp * PJ * 32;
+  };
+  auto issue = [&](uint4 (&buf)[PJ], uint16_t (&sb)[PJ], int p) {
     const uint4* q = wptr(p) + lane;
 #pragma unroll
     for (int j = 0; j < PJ; ++j) buf[j] = q[j * kWave];
+    if constexpr (!kLdsScales) {
+      const uint16_t* sq = sptr(p) + lane;
+#pragma unroll
+      for (int j = 0; j < PJ; ++j) sb[j] = sq[j * kWave];
+    }
   };
   // (The compiler moved the activation loads, through a __restrict__ pointer,
   // behind the weight loads, so their LDS stores and the barrier waited on the
   // weights.)
   __builtin_amdgcn_sched_barrier(0);
   uint4 A[PJ], B[PJ];
-  issue(A, 0);
-  issue(B, 1);
+  uint16_t SA[PJ], SB[PJ];
+  issue(A, SA, 0);
+  issue(B, SB, 1);
 
   // Stage: activation piece g = 4 s + i of token t -> s_act[t][i][s].
 #pragma unroll
@@ -653,7 +673,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
         make_uint4(av[4 * u], av[4 * u + 1], av[4 * u + 2], av[4 * u + 3]);
   }
 #pragma unroll
-  for (int u = 0; u < kSL; ++u) {
+  for (int u = 0; u < (kLdsScales ? kSL : 0); ++u) {
     const int d = min(tid + u * kThreads, kScDw - 1);
     const uint32_t raw = sv[u];
     const float lo = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
@@ -690,10 +710,15 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   };
 
   // One load: step J of period p (its half h, period pp within the half).
-  auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
+  auto step = [&]<int J>(const uint4& wv, uint16_t sraw, const float* sc, const uint4* act_lds) {
     uint32_t wd[16];
     w4_pairs(wv, wd);
-    const float s = sc[(J * 32 + lane) / GPS];
+    float s;
+    if constexpr (kLdsScales) {
+      s = sc[(J * 32 + lane) / GPS];
+    } else {
+      s = s_f16 ? float(__builtin_bit_cast(_Float16, sraw)) : __uint_as_float(uint32_t(sraw) << 16);
+    }
     constexpr int r_lo = (32 * J) / KU, r_hi = (32 * J + 31) / KU;
     float sm[r_hi - r_lo + 1];
 #pragma unroll
@@ -729,9 +754,9 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     const int pp = h ? p - NPH : p;
     return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * (32 / GPS);
   };
-  auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], int p) {
+  auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], uint16_t (&sb)[PJ], int p) {
     shift();
-    const float* sc = scales(p);
+    const float* sc = kLdsScales ? scales(p) : s_sc;
     // The activation reads are the same every period; an opaque offset keeps
     // the compiler from hoisting them out of the loop (80 VGPRs at TB = 1,
     // which spilled).
@@ -739,24 +764,27 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     asm volatile("" : "+s"(z));
     const uint4* ap = s_act + z;
     const uint4* nq = wptr(REFILL ? p + 2 : p) + lane;
+    const uint16_t* nsq = kLdsScales ? nullptr : sptr(REFILL ? p + 2 : p) + lane;
     [&]<int... J>(std::integer_sequence<int, J...>) {
       // Steps in program order: left free, the scheduler hoisted the first
       // decode op of every buffered load to the top of the loop, so each
       // iteration began with s_waitcnt vmcnt(0) on both periods (the asm in
       // step pins its arithmetic, the scheduling barrier its loads).
-      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sc, ap),
-        REFILL ? (void)(buf[J] = nq[J * kWave]) : (void)0),
+      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sb[J], sc, ap),
+        REFILL ? (void)(buf[J] = nq[J * kWave],
+                        kLdsScales ? (void)0 : (void)(sb[J] = nsq[J * kWave]))
+               : (void)0),
        ...);
     }(std::make_integer_sequence<int, PJ>{});
   };
 
 #pragma unroll 1
   for (int p = 0; p < NP - 2; p += 2) {
-    period.template operator()<true>(A, p);
-    period.template operator()<true>(B, p + 1);
+    period.template operator()<true>(A, SA, p);
+    period.template operator()<true>(B, SB, p + 1);
   }
-  period.template operator()<false>(A, NP - 2);
-  period.template operator()<false>(B, NP - 1);
+  period.template operator()<false>(A, SA, NP - 2);
+  period.template operator()<false>(B, SB, NP - 1);
 
   // acc[r][t]: lane partials of the wave's row r (silu: 0-7 gate, 8-15 up).
 #pragma unroll
