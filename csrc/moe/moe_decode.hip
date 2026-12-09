@@ -66,6 +66,10 @@ namespace strix {
 namespace {
 
 constexpr int kDecMaxTokens = 16;
+// The w4 streaming kernel at group 32 stages at most 4 tokens per block (TB)
+// and routes per slot, so it takes speculative-verify batches past 16
+// (Qwen4-35B-A3B W4A16: 8 sequences x (1 + 2 MTP) = 24 tokens).
+constexpr int kDecW4G32MaxTokens = 64;
 constexpr int kChunkU4 = 32;     // uint4 per wave load (512 B)
 constexpr int kScaleBlock = 128;
 constexpr int kMaxKBlocks = 64;  // block scales: K <= 8192
@@ -523,14 +527,18 @@ constexpr int w4s_waves_per_eu() {
   return TB == 1 ? 10 : TB == 2 ? 8 : 5;
 }
 
-template <int KU, int ACT, int TB>
+// GPS: 32-k slices per scale group (4: group 128, Qwen3.8-Flash-Next; 1:
+// group 32, Qwen4-35B-A3B W4A16).
+template <int KU, int ACT, int TB, int GPS>
 __global__ __launch_bounds__(kW4sWaves* kWave)
 __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda,
     const uint8_t* __restrict__ w, int64_t w_es, const uint16_t* __restrict__ w_scale,
     int s_f16, int64_t s_es, const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
     const float* __restrict__ topk_w, int half_n, int num_experts) {
-  constexpr int G = KU / 4;  // group 128: four 32-k slices
+  static_assert(GPS == 1 || GPS == 4, "group 32 or 128");
+  static_assert(KU % GPS == 0);
+  constexpr int G = KU / GPS;  // scale groups per row
   constexpr int kG = w4s_gcd(KU, 32);
   constexpr int PJ = KU / kG;   // loads per period
   constexpr int RPP = 32 / kG;  // rows per period
@@ -545,12 +553,17 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   constexpr int kPeriodBytes = RPP * KU * 16;
   constexpr int kActU4 = TB * 4 * KU;                     // 16-byte activation pieces
   constexpr int kAL = (kActU4 + kThreads - 1) / kThreads;  // per thread
-  constexpr int kScDw = kHalves * kBlkRows * G / 2;       // scale dwords (two 16-bit)
+  // Group 128 stages the block's scales in LDS as fp32; group 32 (one scale
+  // per lane slice) loads each lane's scale from global next to its weight
+  // slice (32 lanes: 64 contiguous bytes), double-buffered the same way, so
+  // the prologue does not wait on scales and LDS holds activations only.
+  constexpr bool kLdsScales = GPS != 1;
+  constexpr int kScDw = kLdsScales ? kHalves * kBlkRows * G / 2 : 1;  // scale dwords
   constexpr int kSL = (kScDw + kThreads - 1) / kThreads;
   static_assert((kBlkRows * G) % 2 == 0);
 
   __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
-  __shared__ float s_sc[kHalves * kBlkRows * G];                // [half][row][group]
+  __shared__ float s_sc[kLdsScales ? kHalves * kBlkRows * G : 1];  // [half][row][group]
 
   const int tid = threadIdx.x, lane = tid % kWave;
   const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -613,12 +626,14 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   const uint16_t* se = w_scale + (int64_t)e * s_es;
   typedef uint32_t sstage_t __attribute__((ext_vector_type(kSL)));
   sstage_t sv;
+  if constexpr (kLdsScales) {
 #pragma unroll
-  for (int u = 0; u < kSL; ++u) {
-    const int d = min(tid + u * kThreads, kScDw - 1);
-    const int h = d / (kBlkRows * G / 2), r = d - h * (kBlkRows * G / 2);
-    const int row0 = (h ? half_n : 0) + c0;
-    sv[u] = reinterpret_cast<const uint32_t*>(se + (int64_t)row0 * G)[r];
+    for (int u = 0; u < kSL; ++u) {
+      const int d = min(tid + u * kThreads, kScDw - 1);
+      const int h = d / (kBlkRows * G / 2), r = d - h * (kBlkRows * G / 2);
+      const int row0 = (h ? half_n : 0) + c0;
+      sv[u] = reinterpret_cast<const uint32_t*>(se + (int64_t)row0 * G)[r];
+    }
   }
   const uint8_t* we = w + (int64_t)e * w_es;
   auto wptr = [&](int p) {  // the wave's period p, as uint4 (uniform)
@@ -627,18 +642,31 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     const int row0 = (h ? half_n : 0) + c0 + wave * HR;
     return reinterpret_cast<const uint4*>(we + (int64_t)row0 * (KU * 16) + pp * kPeriodBytes);
   };
-  auto issue = [&](uint4 (&buf)[PJ], int p) {
+  // Group 32: the wave's period p of scales, [rows][G] = PJ * 32 slices.
+  auto sptr = [&](int p) {
+    const int h = SILU && p >= NPH;
+    const int pp = h ? p - NPH : p;
+    const int row0 = (h ? half_n : 0) + c0 + wave * HR;
+    return se + (int64_t)row0 * G + pp * PJ * 32;
+  };
+  auto issue = [&](uint4 (&buf)[PJ], uint16_t (&sb)[PJ], int p) {
     const uint4* q = wptr(p) + lane;
 #pragma unroll
     for (int j = 0; j < PJ; ++j) buf[j] = q[j * kWave];
+    if constexpr (!kLdsScales) {
+      const uint16_t* sq = sptr(p) + lane;
+#pragma unroll
+      for (int j = 0; j < PJ; ++j) sb[j] = sq[j * kWave];
+    }
   };
   // (The compiler moved the activation loads, through a __restrict__ pointer,
   // behind the weight loads, so their LDS stores and the barrier waited on the
   // weights.)
   __builtin_amdgcn_sched_barrier(0);
   uint4 A[PJ], B[PJ];
-  issue(A, 0);
-  issue(B, 1);
+  uint16_t SA[PJ], SB[PJ];
+  issue(A, SA, 0);
+  issue(B, SB, 1);
 
   // Stage: activation piece g = 4 s + i of token t -> s_act[t][i][s].
 #pragma unroll
@@ -649,7 +677,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
         make_uint4(av[4 * u], av[4 * u + 1], av[4 * u + 2], av[4 * u + 3]);
   }
 #pragma unroll
-  for (int u = 0; u < kSL; ++u) {
+  for (int u = 0; u < (kLdsScales ? kSL : 0); ++u) {
     const int d = min(tid + u * kThreads, kScDw - 1);
     const uint32_t raw = sv[u];
     const float lo = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
@@ -686,10 +714,15 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   };
 
   // One load: step J of period p (its half h, period pp within the half).
-  auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
+  auto step = [&]<int J>(const uint4& wv, uint16_t sraw, const float* sc, const uint4* act_lds) {
     uint32_t wd[16];
     w4_pairs(wv, wd);
-    const float s = sc[J * 8 + (lane >> 2)];
+    float s;
+    if constexpr (kLdsScales) {
+      s = sc[(J * 32 + lane) / GPS];
+    } else {
+      s = s_f16 ? float(__builtin_bit_cast(_Float16, sraw)) : __uint_as_float(uint32_t(sraw) << 16);
+    }
     constexpr int r_lo = (32 * J) / KU, r_hi = (32 * J + 31) / KU;
     float sm[r_hi - r_lo + 1];
 #pragma unroll
@@ -719,15 +752,15 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
       }
     }
   };
-  // The wave's scales of period p: [half][wave's rows][G], 8 groups per load.
+  // The wave's scales of period p: [half][wave's rows][G], 32 / GPS groups per load.
   auto scales = [&](int p) {
     const int h = SILU && p >= NPH;
     const int pp = h ? p - NPH : p;
-    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * 8;
+    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * (32 / GPS);
   };
-  auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], int p) {
+  auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], uint16_t (&sb)[PJ], int p) {
     shift();
-    const float* sc = scales(p);
+    const float* sc = kLdsScales ? scales(p) : s_sc;
     // The activation reads are the same every period; an opaque offset keeps
     // the compiler from hoisting them out of the loop (80 VGPRs at TB = 1,
     // which spilled).
@@ -735,24 +768,27 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     asm volatile("" : "+s"(z));
     const uint4* ap = s_act + z;
     const uint4* nq = wptr(REFILL ? p + 2 : p) + lane;
+    const uint16_t* nsq = kLdsScales ? nullptr : sptr(REFILL ? p + 2 : p) + lane;
     [&]<int... J>(std::integer_sequence<int, J...>) {
       // Steps in program order: left free, the scheduler hoisted the first
       // decode op of every buffered load to the top of the loop, so each
       // iteration began with s_waitcnt vmcnt(0) on both periods (the asm in
       // step pins its arithmetic, the scheduling barrier its loads).
-      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sc, ap),
-        REFILL ? (void)(buf[J] = nq[J * kWave]) : (void)0),
+      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sb[J], sc, ap),
+        REFILL ? (void)(buf[J] = nq[J * kWave],
+                        kLdsScales ? (void)0 : (void)(sb[J] = nsq[J * kWave]))
+               : (void)0),
        ...);
     }(std::make_integer_sequence<int, PJ>{});
   };
 
 #pragma unroll 1
   for (int p = 0; p < NP - 2; p += 2) {
-    period.template operator()<true>(A, p);
-    period.template operator()<true>(B, p + 1);
+    period.template operator()<true>(A, SA, p);
+    period.template operator()<true>(B, SB, p + 1);
   }
-  period.template operator()<false>(A, NP - 2);
-  period.template operator()<false>(B, NP - 1);
+  period.template operator()<false>(A, SA, NP - 2);
+  period.template operator()<false>(B, SB, NP - 1);
 
   // acc[r][t]: lane partials of the wave's row r (silu: 0-7 gate, 8-15 up).
 #pragma unroll
@@ -1112,23 +1148,23 @@ bool aligned16(const torch::Tensor& t) {
   return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
 }
 
-template <int KU, int ACT, int TB>
+template <int KU, int ACT, int TB, int GPS>
 void launch_w4_stream(const DecodeArgs& a, hipStream_t stream) {
   constexpr int kBlkRows = kW4sWaves * (ACT != kActNone ? kW4sRows / 2 : kW4sRows);
   const int cols = ACT != kActNone ? a.n / 2 : a.n;
   const dim3 grid(cols / kBlkRows, a.slots);
-  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB>), grid, dim3(kW4sWaves * kWave), 0,
+  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB, GPS>), grid, dim3(kW4sWaves * kWave), 0,
                      stream, a.out, a.ldo, a.act, a.lda, a.w, a.w_es,
                      static_cast<const uint16_t*>(a.w_scale), int(a.s_type == kScaleF16),
                      a.s_es, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
                      a.num_experts);
 }
 
-template <int KU, int ACT>
+template <int KU, int ACT, int GPS>
 void launch_w4_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
-  if (tb == 1) return launch_w4_stream<KU, ACT, 1>(a, stream);
-  if (tb == 2) return launch_w4_stream<KU, ACT, 2>(a, stream);
-  return launch_w4_stream<KU, ACT, 4>(a, stream);
+  if (tb == 1) return launch_w4_stream<KU, ACT, 1, GPS>(a, stream);
+  if (tb == 2) return launch_w4_stream<KU, ACT, 2, GPS>(a, stream);
+  return launch_w4_stream<KU, ACT, 4, GPS>(a, stream);
 }
 
 }  // namespace
@@ -1145,10 +1181,13 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                   topk_ids.is_contiguous(),
               "topk_ids: contiguous int32 [T, top_k]");
   const int64_t tokens = topk_ids.size(0), slots = tokens * topk_ids.size(1);
-  TORCH_CHECK(tokens <= kDecMaxTokens, "moe_decode takes at most 16 tokens");
-  if (slots == 0) return;
   TORCH_CHECK(mode == "fp8_raw" || mode == "w4", "mode must be fp8_raw or w4, got ", mode);
   const bool w4 = mode == "w4";
+  const bool w4_g32 = w4 && w_scale.has_value() && w_scale->dim() == 3 &&
+                      w_scale->size(2) > 0 && 2 * w.size(2) / w_scale->size(2) == 32;
+  TORCH_CHECK(tokens <= (w4_g32 ? kDecW4G32MaxTokens : kDecMaxTokens),
+              "moe_decode takes at most 16 tokens (64 for group-32 w4)");
+  if (slots == 0) return;
   const int ac = activation == "none"        ? kActNone
                  : activation == "silu"      ? kActSilu
                  : activation == "gelu_tanh" ? kActGeluTanh
@@ -1187,19 +1226,25 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
   auto stream = at::hip::getCurrentHIPStream();
 
   if (w4) {
-    // The streaming kernel's shapes: group 128, 16-bit scales, contiguous
-    // weight and scale rows, w13 K = 2560 with silu or w2 K = 640
-    // (Qwen3.8-Flash-Next).
-    const bool silu_shape = ac == kActSilu && k == 2560 && (n / 2) % (kW4sWaves * 8) == 0;
-    const bool none_shape = ac == kActNone && k == 640 && n % (kW4sWaves * 16) == 0;
-    TORCH_CHECK((silu_shape || none_shape) &&
+    // The streaming kernel's shapes, 16-bit scales, contiguous weight and
+    // scale rows: group 128 with w13 K = 2560 (silu) or w2 K = 640
+    // (Qwen3.8-Flash-Next); group 32 with w13 K = 2048 (silu) or w2 K = 512
+    // (Qwen4-35B-A3B W4A16).
+    const int64_t groups = s.dim() == 3 ? s.size(2) : 0;
+    const int64_t group = groups > 0 ? k / groups : 0;
+    const bool silu_cols = ac == kActSilu && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool none_cols = ac == kActNone && n % (kW4sWaves * 16) == 0;
+    const bool g128 = group == 128 && ((silu_cols && k == 2560) || (none_cols && k == 640));
+    const bool g32 = group == 32 && ((silu_cols && k == 2048) || (none_cols && k == 512));
+    TORCH_CHECK((g128 || g32) && groups * group == k &&
                     (s.scalar_type() == at::kBFloat16 || s.scalar_type() == at::kHalf) &&
-                    s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / 128 &&
-                    s.stride(2) == 1 && s.stride(1) == k / 128 && s.stride(0) % 2 == 0 &&
+                    s.size(0) == e && s.size(1) == n && s.stride(2) == 1 &&
+                    s.stride(1) == groups && s.stride(0) % 2 == 0 &&
                     reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0 &&
                     w.stride(1) == k / 2,
-                "w4: w13 K = 2560 with silu or w2 K = 640, group 128, bf16 / fp16 scales "
-                "[E, N, K / 128] with contiguous rows, contiguous weight rows");
+                "w4: group 128 with w13 K = 2560 (silu) or w2 K = 640, or group 32 with "
+                "w13 K = 2048 (silu) or w2 K = 512; bf16 / fp16 scales [E, N, K / group] "
+                "with contiguous rows, contiguous weight rows");
     const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
                        out.stride(0),
                        reinterpret_cast<const uint16_t*>(act.data_ptr()),
@@ -1230,10 +1275,17 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
       tbs = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
       while (tbs > 1 && c > 0 && tbs > c) tbs /= 2;
     }
-    if (silu_shape)
-      launch_w4_stream_tb<80, kActSilu>(a, tbs, stream);
-    else
-      launch_w4_stream_tb<20, kActNone>(a, tbs, stream);
+    if (g128) {
+      if (ac == kActSilu)
+        launch_w4_stream_tb<80, kActSilu, 4>(a, tbs, stream);
+      else
+        launch_w4_stream_tb<20, kActNone, 4>(a, tbs, stream);
+    } else {
+      if (ac == kActSilu)
+        launch_w4_stream_tb<64, kActSilu, 1>(a, tbs, stream);
+      else
+        launch_w4_stream_tb<16, kActNone, 1>(a, tbs, stream);
+    }
     return;
   }
 

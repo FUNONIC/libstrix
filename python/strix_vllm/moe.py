@@ -738,6 +738,12 @@ def w4a8_blocks() -> tuple[int, int]:
 _W4_DECODE_MAX_TOKENS = min(
     16, int(os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS") or 16)
 )
+# Group 32 (Qwen4-35B-A3B W4A16) takes up to 64 tokens on the streaming kernel
+# (speculative verify of 8 sequences with 2 MTP drafts is 24 tokens).
+# STRIX_MOE_W4_G32_DECODE_MAX_TOKENS=N sets that cap (0 = off).
+_W4_G32_DECODE_MAX_TOKENS = min(
+    64, int(os.environ.get("STRIX_MOE_W4_G32_DECODE_MAX_TOKENS") or 64)
+)
 
 
 @functools.cache
@@ -777,7 +783,8 @@ def _w4_decode_ok(
 ) -> bool:
     """moe_decode "w4" for both GEMMs: size cap, kernel table, layout (the
     streaming kernel reads contiguous weight and 16-bit scale rows)."""
-    if disabled("moe_w4a16_decode") or not 0 < tokens <= _W4_DECODE_MAX_TOKENS:
+    cap = _W4_G32_DECODE_MAX_TOKENS if group == 32 else _W4_DECODE_MAX_TOKENS
+    if disabled("moe_w4a16_decode") or not 0 < tokens <= cap:
         return False
     if not hasattr(torch.ops.strix, "moe_decode"):
         return False
